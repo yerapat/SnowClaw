@@ -10,7 +10,12 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from config import get_cortex_base_url, is_claude_model, is_response_logging_enabled
+from config import (
+    get_cortex_base_url,
+    get_governor_config,
+    is_claude_model,
+    is_response_logging_enabled,
+)
 from masking import SecretMasker
 from response_logging import extract_usage_from_sse_line, log_response_metadata
 from retry import send_with_retry
@@ -32,6 +37,19 @@ def _get_client() -> httpx.AsyncClient:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # v1: log the governor toggle for observability. Per-request model routing
+    # based on this config is deferred to v2 (see CLAUDE.md) — the proxy does
+    # not yet rewrite the `model` field.
+    gov = get_governor_config()
+    if gov.get("enabled"):
+        logger.info(
+            "Cost governor enabled (policy=%s defaultTier=%s) — v1 static routing; "
+            "proxy does not rewrite models yet",
+            gov.get("policy", "cheapest-capable"),
+            gov.get("defaultTier", "mid"),
+        )
+    else:
+        logger.info("Cost governor disabled/unset — passthrough routing")
     yield
     global _client
     if _client is not None:

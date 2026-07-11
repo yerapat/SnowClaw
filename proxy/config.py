@@ -1,5 +1,6 @@
 """Configuration for the Cortex proxy."""
 
+import json
 import os
 import tomllib
 from pathlib import Path
@@ -52,3 +53,23 @@ def is_response_logging_enabled() -> bool:
     """
     val = os.environ.get("PROXY_LOG_RESPONSES", "").lower()
     return val in ("1", "true", "yes")
+
+
+def get_governor_config() -> dict:
+    """Parse the cost-governor toggle from the SNOWCLAW_GOVERNOR env var.
+
+    Returns a dict like ``{"enabled": bool, "policy": str, "defaultTier": str}``.
+    Defaults to disabled/no-op when the env var is unset or malformed — the
+    standalone proxy never sets it, and v1 does no per-request routing on it
+    (this is plumbing for the deferred v2 dynamic router). See CLAUDE.md.
+    """
+    raw = os.environ.get("SNOWCLAW_GOVERNOR", "").strip()
+    if not raw:
+        return {"enabled": False}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return {"enabled": False}

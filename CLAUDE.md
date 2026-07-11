@@ -100,6 +100,7 @@ Multi-module Python CLI using argparse + Rich + InquirerPy. Installed via `pipx 
 |---------|-------------|
 | `snowclaw setup` | Interactive wizard: scaffolds user files, collects credentials, writes .env + openclaw.json + connections.toml, detects network rules, optionally creates Snowflake objects |
 | `snowclaw setup --force` | Same as setup, but overwrites existing template files |
+| `snowclaw setup --disable-governor` | Setup with the cost governor turned off (governor is on by default) |
 | `snowclaw dev` | Assembles build context, runs `docker compose up --build` (openclaw + proxy) |
 | `snowclaw build` | Assembles build context, builds both Docker images (no deploy) |
 | `snowclaw deploy` | Full pipeline: check network rules, build/push both images, update secrets, upload config to stage, create/alter SPCS service |
@@ -109,6 +110,9 @@ Multi-module Python CLI using argparse + Rich + InquirerPy. Installed via `pipx 
 | `snowclaw restart` | Restart service to pick up config changes |
 | `snowclaw logs` | Fetch container logs (`-n`, `--container`, `--instance` flags) |
 | `snowclaw update` | Update `openclaw_version` in marker, optionally redeploy |
+| `snowclaw governor status` | Show cost-governor state, the routed default model, and the model tier/cost catalog |
+| `snowclaw governor enable` | Enable the cost governor and patch `openclaw.json` in place (channels preserved) |
+| `snowclaw governor disable` | Disable the cost governor and remove its `openclaw.json` block |
 | `snowclaw pull` | Pull skills/ and openclaw.json from SPCS stage (`--skills-only`, `--config-only`). Workspace files are not synced — use `snowclaw download` |
 | `snowclaw push` | Push skills/ and openclaw.json to SPCS stage (`--skills-only`, `--config-only`). Workspace files are not synced — use `snowclaw upload` |
 | `snowclaw ls [path]` | List files in the SPCS workspace (paths are workspace-relative) |
@@ -367,6 +371,61 @@ Single container, public endpoint on port 8080, no volumes, no secrets, no maski
 
 Both use `$SNOWFLAKE_TOKEN` for auth. Routing happens at config-write time via `provider_for_model()` in `snowclaw/config.py` — Claude models go to `cortex-claude`, everything else to `cortex-openai`. Users can add additional providers manually to `openclaw.json`.
 
+## Cost Governor (`snowclaw/governor.py` + `snowclaw/config.py`)
+
+An opt-out cost control that biases model routing toward the cheapest *capable*
+model tier to reduce Cortex spend (Cortex credit cost varies up to ~59x between
+the cheapest open model and a frontier model). **On by default**; opt out with
+`snowclaw setup --disable-governor` or `snowclaw governor disable`.
+
+### Selection policy
+
+**Vendor-neutral, cheapest-capable.** Models are ranked purely on a maintained
+credits-per-1M-token cost table (`MODEL_COST` in `snowclaw/config.py`) across all
+Cortex vendors (Claude, GPT, Llama, Mistral) — there is deliberately **no vendor
+bias**. Anthropic's `claude-haiku-4-5` competes in the low tier on genuine cost,
+not by fiat. The cost figures are hand-maintained estimates (Snowflake doesn't
+publish per-model credit costs inline); refresh them from the official
+consumption table when exact billing accuracy matters.
+
+### Model tiers
+
+`GOVERNOR_TIERS = (low, mid, high)`, assigned in `MODEL_COST`:
+- **low** — cheap bulk / simple turns (`claude-haiku-4-5`, `llama3.1-8b`, `mistral-7b`, `openai-gpt-5.4-nano`)
+- **mid** — default general work; the governor's default routing target (`llama3.3-70b`, `mistral-large3`, `openai-gpt-4.1`, `claude-sonnet-4-6`)
+- **high** — reserved for escalation (`claude-opus-*`, `openai-gpt-5.1`, `gemini-3.1-pro`, `deepseek-r1`)
+
+Helpers in `config.py`: `models_in_tier`, `cheapest_in_tier`, `governor_default_model`
+(cheapest in `GOVERNOR_DEFAULT_TIER`), `crossover_ratio(cheap, expensive)` (how
+many cheap calls equal one expensive call — the loop-economics number), and
+`governor_tier_catalog` (serialized tier/cost map for `openclaw.json`).
+
+### How it works (v1 — static tiers)
+
+- `.snowclaw/governor.json` (`GovernorConfig`: `enabled`, `policy`, `default_tier`, `version`) is the source of truth, committed to git. A **missing file defaults to enabled**, so existing projects opt in on upgrade. `.snowclaw/config.json` carries `governor_version` (mirrors `security_version`).
+- When enabled, `write_openclaw_config` sets `agents.defaults.model` to `governor_default_model()` (cheapest-capable mid tier) and writes a transparent `agents.defaults.params.governor` block (policy + full tier/cost catalog) into `openclaw.json`. When disabled, behavior is identical to pre-governor (user's picked default, no block).
+- The compact toggle is also written to `.env` as `SNOWCLAW_GOVERNOR` (non-secret JSON) and threaded to the cortex-proxy via `service.yaml` / docker-compose. The proxy (`get_governor_config` in `proxy/config.py`) logs it at startup but **does not yet rewrite request models** — v1 routing is entirely the static default written into `openclaw.json`.
+- `snowclaw governor enable/disable` patch `openclaw.json` **in place** (preserving channels/tools — they don't regenerate from `settings`), refresh the `.env` toggle, and print the push/restart nudge.
+
+### Backward compatibility & upgrade path
+
+Existing deployments get the governor with no manual config surgery: upgrade the
+CLI (`git pull` in the checkout → `pipx install -e`, via `install.sh`), then run
+`snowclaw deploy`. `migrate_add_governor(root)` — an idempotent migration hooked
+into `assemble_build_context` next to the other `openclaw.json` migrations —
+injects the governor block and repoints the default on the next build. Per-agent
+`agents.<name>.model` overrides are left untouched. `snowclaw governor disable`
+turns it back off.
+
+### Deferred to v2 (see Future Work)
+
+Per-request dynamic tier selection + loop-cost crossover *enforcement* in the
+proxy (`proxy/transforms.py`): classify each request, downgrade to `low` when
+safe, track a per-session loop count and escalate a tier at the `crossover_ratio`
+budget. v1 ships the crossover math and cost catalog as data; the proxy plumbing
+(`SNOWCLAW_GOVERNOR` env + `get_governor_config`) is in place so v2 is a
+proxy-image-only change.
+
 ## Channels (`snowclaw/channels.py`)
 
 Multi-channel support with interactive management via `snowclaw channel` commands.
@@ -525,6 +584,8 @@ Single container, public endpoint. No masking, no secrets, no volumes. Each user
 
 ## Future Work
 
+- **Cost governor v2** — proxy-side dynamic model routing: per-request complexity classification, downgrade to the `low` tier when safe, and loop-cost crossover enforcement (escalate a tier once a cheap model has looped past the `crossover_ratio` budget). The `SNOWCLAW_GOVERNOR` env plumbing and cost catalog already ship in v1.
+- **CLI update nudge (recommend to Jacob)** — SnowClaw has no "a newer CLI is available" check today (`install.sh` only pulls on manual re-run). A lightweight best-effort check on `deploy`/`status` — compare local `__version__` against `origin/main` — would surface new features (like the governor) to existing deployments and prompt `snowclaw upgrade`. Pending scope approval.
 - Custom UI for SQL query results and visualizations
 - Out-of-the-box Snowflake skills from Cortex Code
 - Session maintenance config (pruning, rotation, max disk usage)

@@ -11,6 +11,7 @@ from snowclaw.commands import (
     cmd_deploy,
     cmd_dev,
     cmd_download,
+    cmd_governor,
     cmd_logs,
     cmd_ls,
     cmd_model,
@@ -40,6 +41,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     setup_parser = sub.add_parser("setup", help="Interactive first-time setup wizard")
     setup_parser.add_argument("--force", action="store_true", help="Overwrite existing template files")
+    setup_parser.add_argument(
+        "--disable-governor",
+        action="store_true",
+        help="Disable the cost governor (default: enabled — routes to cheapest-capable models)",
+    )
     sub.add_parser("dev", help="Assemble build context and run locally with docker compose")
     build_parser = sub.add_parser("build", help="Assemble build context and build Docker image")
     build_parser.add_argument("--tag", default="latest", help="Docker image tag (default: latest)")
@@ -154,6 +160,15 @@ def build_parser() -> argparse.ArgumentParser:
     model_sub.add_parser("list", help="List available models")
     model_sub.add_parser("set", help="Change the default model")
 
+    # --- snowclaw governor ---
+    gov_parser = sub.add_parser(
+        "governor", help="Manage the cost governor (cheapest-capable model routing)"
+    )
+    gov_sub = gov_parser.add_subparsers(dest="governor_command")
+    gov_sub.add_parser("status", help="Show governor state and model tiers")
+    gov_sub.add_parser("enable", help="Enable the cost governor and regenerate openclaw.json")
+    gov_sub.add_parser("disable", help="Disable the cost governor and regenerate openclaw.json")
+
     # --- snowclaw proxy ---
     proxy_parser = sub.add_parser(
         "proxy", help="Deploy a standalone Cortex proxy for external OpenClaw agents"
@@ -196,6 +211,7 @@ def main():
         "channel": cmd_channel,
         "plugins": cmd_plugins,
         "model": cmd_model,
+        "governor": cmd_governor,
         "proxy": cmd_proxy,
         "logs": cmd_logs,
         "upgrade": cmd_upgrade,

@@ -8,7 +8,11 @@ import shutil
 import sys
 from pathlib import Path
 
-from snowclaw.config import migrate_claude_context_window, migrate_openclaw_config
+from snowclaw.config import (
+    migrate_add_governor,
+    migrate_claude_context_window,
+    migrate_openclaw_config,
+)
 from snowclaw.network import (
     CHANNEL_REGISTRY,
     TOOL_REGISTRY,
@@ -138,6 +142,7 @@ def assemble_build_context(root: Path) -> Path:
     # Auto-migrate pre-existing openclaw.json. Each migration is idempotent.
     migrate_openclaw_config(root)
     migrate_claude_context_window(root)
+    migrate_add_governor(root)
 
     build_dir = root / ".snowclaw" / "build"
 
@@ -364,6 +369,7 @@ def assemble_build_context(root: Path) -> Path:
                 content = content.replace("__PROXY_SECRETS__", proxy_block)
                 content = content.replace("__SNOWCLAW_MASK_VARS__", mask_vars_value)
                 content = content.replace("__PROXY_LOG_RESPONSES__", env_values.get("PROXY_LOG_RESPONSES", ""))
+                content = content.replace("__SNOWCLAW_GOVERNOR__", env_values.get("SNOWCLAW_GOVERNOR", ""))
                 content = content.replace("__SNOWCLAW_ACCOUNT__", account)
                 content = content.replace("__SNOWCLAW_USER__", sf_user)
                 content = content.replace("__SNOWCLAW_WAREHOUSE__", warehouse_value)

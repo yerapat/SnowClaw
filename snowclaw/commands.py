@@ -16,7 +16,23 @@ from InquirerPy import inquirer
 from rich.panel import Panel
 
 from snowclaw import __version__
-from snowclaw.config import CORTEX_MODELS, provider_for_model, write_connections_toml, write_dotenv, write_openclaw_config
+from snowclaw.config import (
+    CORTEX_MODELS,
+    MODEL_COST,
+    GOVERNOR_TIERS,
+    governor_default_model,
+    models_in_tier,
+    provider_for_model,
+    write_connections_toml,
+    write_dotenv,
+    write_openclaw_config,
+)
+from snowclaw.governor import (
+    GOVERNOR_VERSION,
+    GovernorConfig,
+    load_governor_config,
+    save_governor_config,
+)
 from snowclaw.channels import (
     channel_add,
     channel_edit,
@@ -416,8 +432,20 @@ def cmd_setup(args: argparse.Namespace):
         "admin_role": admin_role,
         "runtime_role": runtime_role,
         "security_version": 2,
+        "governor_version": GOVERNOR_VERSION,
     }
     write_marker(root, marker)
+
+    # --- Cost governor (enabled by default; --disable-governor opts out) ---
+    governor_enabled = not getattr(args, "disable_governor", False)
+    save_governor_config(root, GovernorConfig(enabled=governor_enabled))
+    if governor_enabled:
+        console.print(
+            f"  [green]✓[/green] Cost governor [bold]enabled[/bold] "
+            f"[dim](vendor-neutral cheapest-capable; default → {governor_default_model()})[/dim]"
+        )
+    else:
+        console.print("  [dim]Cost governor disabled (--disable-governor).[/dim]")
 
     # --- Write config files ---
     console.print()
@@ -2362,6 +2390,121 @@ def model_set():
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     model_name = next((m["name"] for m in CORTEX_MODELS if m["id"] == selected), selected)
     console.print(f"  [green]✓[/green] Default model set to [bold]{model_name}[/bold]")
+
+
+def cmd_governor(args: argparse.Namespace):
+    """Manage the cost governor (cheapest-capable model routing)."""
+    sub = getattr(args, "governor_command", None)
+    root = find_project_root()
+    if not sub:
+        _governor_status(root)
+        return
+
+    dispatch = {
+        "status": lambda: _governor_status(root),
+        "enable": lambda: _governor_set_enabled(root, True),
+        "disable": lambda: _governor_set_enabled(root, False),
+    }
+    handler = dispatch.get(sub)
+    if handler:
+        handler()
+
+
+def _governor_status(root: Path):
+    """Show governor state, the routed default, and the model tier catalog."""
+    from rich.table import Table
+
+    cfg = load_governor_config(root)
+    state = "[green]enabled[/green]" if cfg.enabled else "[dim]disabled[/dim]"
+    console.print(f"Cost governor: {state}")
+    console.print(f"  policy: [cyan]{cfg.policy}[/cyan]   default tier: [cyan]{cfg.default_tier}[/cyan]")
+    if cfg.enabled:
+        console.print(f"  default model → [bold]{governor_default_model()}[/bold] (cheapest-capable)")
+    console.print()
+
+    table = Table(title="Model tiers (credits / 1M tokens — maintained estimates)")
+    table.add_column("Tier")
+    table.add_column("Model")
+    table.add_column("Family")
+    table.add_column("Credits/Mtok", justify="right")
+    for tier in GOVERNOR_TIERS:
+        for mid in models_in_tier(tier):
+            meta = MODEL_COST[mid]
+            table.add_row(tier, mid, meta["family"], f"{meta['credits_per_mtok']:.2f}")
+    console.print(table)
+
+
+def _update_env_governor(root: Path, cfg) -> None:
+    """Refresh the SNOWCLAW_GOVERNOR line in .env so local dev picks up the toggle.
+
+    No-op if .env doesn't exist yet (setup will write it). The full tier catalog
+    lives in openclaw.json; .env only carries the compact toggle for the proxy.
+    """
+    env_path = root / ".env"
+    if not env_path.exists():
+        return
+    value = json.dumps(
+        {"enabled": cfg.enabled, "policy": cfg.policy, "defaultTier": cfg.default_tier},
+        separators=(",", ":"),
+    )
+    lines = env_path.read_text().splitlines()
+    new_line = f"SNOWCLAW_GOVERNOR={value}"
+    for i, line in enumerate(lines):
+        if line.startswith("SNOWCLAW_GOVERNOR="):
+            lines[i] = new_line
+            break
+    else:
+        lines.append(new_line)
+    env_path.write_text("\n".join(lines) + "\n")
+
+
+def _governor_set_enabled(root: Path, enabled: bool):
+    """Toggle the governor, then patch openclaw.json in place (preserving channels).
+
+    We edit openclaw.json directly rather than regenerating it from scratch —
+    regeneration needs the full setup `settings` (channels/tools) which we don't
+    have here. Mirrors how `model_set` edits in place.
+    """
+    cfg = load_governor_config(root)
+    if cfg.enabled == enabled:
+        console.print(f"[dim]Cost governor already {'enabled' if enabled else 'disabled'}.[/dim]")
+        return
+
+    cfg.enabled = enabled
+    save_governor_config(root, cfg)
+    _update_env_governor(root, cfg)
+
+    config_path = root / "openclaw.json"
+    if config_path.exists():
+        config = json.loads(config_path.read_text())
+        defaults = config.setdefault("agents", {}).setdefault("defaults", {})
+        params = defaults.setdefault("params", {})
+        if enabled:
+            from snowclaw.config import _governor_config_block
+
+            params["governor"] = _governor_config_block(cfg)
+            default_model_id = governor_default_model()
+            defaults["model"] = f"{provider_for_model(default_model_id)}/{default_model_id}"
+        else:
+            params.pop("governor", None)
+            if not params:
+                defaults.pop("params", None)
+        config_path.write_text(json.dumps(config, indent=2) + "\n")
+
+    if enabled:
+        console.print(
+            f"  [green]✓[/green] Cost governor [bold]enabled[/bold] "
+            f"[dim](default → {governor_default_model()})[/dim]"
+        )
+    else:
+        console.print(
+            "  [green]✓[/green] Cost governor [bold]disabled[/bold] "
+            "[dim](set your preferred default with `snowclaw model set`)[/dim]"
+        )
+    console.print(
+        "  [dim]Deployed already? Run [cyan]snowclaw push --config-only[/cyan] then "
+        "[cyan]snowclaw restart[/cyan] to apply.[/dim]"
+    )
 
 
 def cmd_logs(args: argparse.Namespace):

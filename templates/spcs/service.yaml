@@ -26,6 +26,7 @@ __OPENCLAW_SECRETS__
         CORTEX_BASE_URL: https://__SNOWCLAW_ACCOUNT__.snowflakecomputing.com/api/v2/cortex/v1
         SNOWCLAW_MASK_VARS: __SNOWCLAW_MASK_VARS__
         PROXY_LOG_RESPONSES: __PROXY_LOG_RESPONSES__
+        SNOWCLAW_GOVERNOR: '__SNOWCLAW_GOVERNOR__'
 __PROXY_SECRETS__
       resources:
         requests:

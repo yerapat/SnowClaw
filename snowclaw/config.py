@@ -15,14 +15,110 @@ CORTEX_CLAUDE_CONTEXT_WINDOW = 1048576
 CORTEX_CLAUDE_MODELS = [
     {"id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "contextWindow": CORTEX_CLAUDE_CONTEXT_WINDOW, "maxTokens": DEFAULT_MAX_TOKENS},
     {"id": "claude-opus-4-6", "name": "Claude Opus 4.6", "contextWindow": CORTEX_CLAUDE_CONTEXT_WINDOW, "maxTokens": DEFAULT_MAX_TOKENS},
+    {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "contextWindow": CORTEX_CLAUDE_CONTEXT_WINDOW, "maxTokens": DEFAULT_MAX_TOKENS},
 ]
 
 CORTEX_OPENAI_MODELS = [
     {"id": "openai-gpt-5.1", "name": "GPT-5.1", "contextWindow": 1047576, "maxTokens": DEFAULT_MAX_TOKENS},
+    {"id": "llama3.3-70b", "name": "Llama 3.3 70B", "contextWindow": 131072, "maxTokens": DEFAULT_MAX_TOKENS},
+    {"id": "llama3.1-8b", "name": "Llama 3.1 8B", "contextWindow": 131072, "maxTokens": DEFAULT_MAX_TOKENS},
+    {"id": "mistral-7b", "name": "Mistral 7B", "contextWindow": 32000, "maxTokens": DEFAULT_MAX_TOKENS},
+    {"id": "openai-gpt-5.4-nano", "name": "GPT-5.4 nano", "contextWindow": 400000, "maxTokens": DEFAULT_MAX_TOKENS},
 ]
 
 # Combined list — Claude first so the setup wizard's "(Recommended)" marker lands on Claude.
 CORTEX_MODELS = CORTEX_CLAUDE_MODELS + CORTEX_OPENAI_MODELS
+
+
+# ---------------------------------------------------------------------------
+# Cost governor: model cost table + tier catalog
+# ---------------------------------------------------------------------------
+#
+# Cost is expressed in Snowflake AI credits per 1M *output* tokens. Snowflake
+# does not publish these inline in the SQL docs, so the values below are
+# MAINTAINED PLACEHOLDERS approximating the April-2026 AI Services consumption
+# table's relative ordering — they are correct enough to rank tiers and compute
+# the loop-cost crossover, but should be refreshed from the official consumption
+# table (https://www.snowflake.com/legal-files/CreditConsumptionTable.pdf) when
+# exact billing accuracy matters. Treat this like CORTEX_MODELS: hand-maintained.
+#
+# Tiers:
+#   low  — cheap bulk / simple turns
+#   mid  — default general work (the governor's default routing target)
+#   high — hard reasoning, reserved for escalation
+GOVERNOR_TIERS = ("low", "mid", "high")
+
+MODEL_COST: dict[str, dict] = {
+    # low tier
+    "claude-haiku-4-5":   {"tier": "low",  "credits_per_mtok": 1.00, "family": "anthropic"},
+    "llama3.1-8b":        {"tier": "low",  "credits_per_mtok": 0.19, "family": "meta"},
+    "mistral-7b":         {"tier": "low",  "credits_per_mtok": 0.12, "family": "mistral"},
+    "openai-gpt-5.4-nano": {"tier": "low", "credits_per_mtok": 0.20, "family": "openai"},
+    # mid tier
+    "llama3.3-70b":       {"tier": "mid",  "credits_per_mtok": 1.21, "family": "meta"},
+    "mistral-large3":     {"tier": "mid",  "credits_per_mtok": 1.40, "family": "mistral"},
+    "openai-gpt-4.1":     {"tier": "mid",  "credits_per_mtok": 1.40, "family": "openai"},
+    "claude-sonnet-4-6":  {"tier": "mid",  "credits_per_mtok": 2.55, "family": "anthropic"},
+    # high tier
+    "deepseek-r1":        {"tier": "high", "credits_per_mtok": 2.70, "family": "deepseek"},
+    "gemini-3.1-pro":     {"tier": "high", "credits_per_mtok": 4.00, "family": "google"},
+    "openai-gpt-5.1":     {"tier": "high", "credits_per_mtok": 5.50, "family": "openai"},
+    "claude-opus-4-6":    {"tier": "high", "credits_per_mtok": 12.0, "family": "anthropic"},
+}
+
+# The default tier the governor routes general agent work to when enabled.
+GOVERNOR_DEFAULT_TIER = "mid"
+
+
+def models_in_tier(tier: str) -> list[str]:
+    """Return model ids assigned to ``tier``, cheapest first."""
+    ids = [mid for mid, meta in MODEL_COST.items() if meta["tier"] == tier]
+    return sorted(ids, key=lambda mid: MODEL_COST[mid]["credits_per_mtok"])
+
+
+def cheapest_in_tier(tier: str) -> str | None:
+    """Return the cheapest model id in ``tier`` (vendor-neutral), or None if empty."""
+    ranked = models_in_tier(tier)
+    return ranked[0] if ranked else None
+
+
+def crossover_ratio(cheap_id: str, expensive_id: str) -> float:
+    """How many ``cheap_id`` calls cost the same as one ``expensive_id`` call.
+
+    This is the loop-economics number: a low-cost model can iterate this many
+    times before its cumulative cost matches a single higher-tier call. Returns
+    ``inf`` if the cheap model has zero/unknown cost.
+    """
+    cheap = MODEL_COST.get(cheap_id, {}).get("credits_per_mtok", 0.0)
+    expensive = MODEL_COST.get(expensive_id, {}).get("credits_per_mtok", 0.0)
+    if cheap <= 0:
+        return float("inf")
+    return expensive / cheap
+
+
+def governor_default_model() -> str:
+    """Cheapest-capable model id for the governor's default routing tier."""
+    return cheapest_in_tier(GOVERNOR_DEFAULT_TIER) or CORTEX_MODELS[0]["id"]
+
+
+def governor_tier_catalog() -> dict:
+    """Serializable tier → [{id, credits_per_mtok, family}] map for openclaw.json.
+
+    Emitted into the governor config block so routing decisions are transparent
+    and so the (deferred) v2 proxy router can consume the same cost data.
+    """
+    catalog: dict[str, list[dict]] = {}
+    for tier in GOVERNOR_TIERS:
+        catalog[tier] = [
+            {
+                "id": mid,
+                "provider": provider_for_model(mid),
+                "credits_per_mtok": MODEL_COST[mid]["credits_per_mtok"],
+                "family": MODEL_COST[mid]["family"],
+            }
+            for mid in models_in_tier(tier)
+        ]
+    return catalog
 
 
 def provider_for_model(model_id: str) -> str:
@@ -243,10 +339,23 @@ def write_dotenv(root: Path, settings: dict):
         f"CORTEX_BASE_URL=https://{settings['account']}.snowflakecomputing.com/api/v2/cortex/v1"
     )
 
+    # Cost governor — compact, non-secret JSON the proxy reads at startup. Full
+    # tier/cost catalog lives in openclaw.json; the proxy only needs the toggle.
+    from snowclaw.governor import load_governor_config
+
+    _gov = load_governor_config(root)
+    lines.append(
+        "SNOWCLAW_GOVERNOR="
+        + json.dumps(
+            {"enabled": _gov.enabled, "policy": _gov.policy, "defaultTier": _gov.default_tier},
+            separators=(",", ":"),
+        )
+    )
+
     # Collect keys managed by setup so we can preserve user-added extras
     managed_keys = {"SNOWCLAW_DB", "SNOWCLAW_SCHEMA", "SNOWFLAKE_ACCOUNT",
                     "SNOWFLAKE_USER", "SNOWFLAKE_TOKEN", "SNOWFLAKE_RUNTIME_TOKEN",
-                    "CORTEX_BASE_URL", "SNOWCLAW_MASK_VARS"}
+                    "CORTEX_BASE_URL", "SNOWCLAW_MASK_VARS", "SNOWCLAW_GOVERNOR"}
     for ch_key in settings.get("channels", []):
         entry = CHANNEL_REGISTRY.get(ch_key)
         if entry:
@@ -272,7 +381,7 @@ def write_dotenv(root: Path, settings: dict):
     mask_vars: list[str] = []
     # Add all env vars that have values (except known config vars)
     config_only = {"SNOWCLAW_DB", "SNOWCLAW_SCHEMA", "SNOWCLAW_MASK_VARS",
-                   "CORTEX_BASE_URL", "IMAGE_TAG"}
+                   "CORTEX_BASE_URL", "IMAGE_TAG", "SNOWCLAW_GOVERNOR"}
     for line_str in lines:
         if line_str.startswith("#") or "=" not in line_str:
             continue
@@ -289,9 +398,94 @@ def write_dotenv(root: Path, settings: dict):
     console.print(f"  [green]✓[/green] Wrote {root / '.env'}")
 
 
+def migrate_add_governor(root: Path) -> bool:
+    """Idempotently add the cost governor to a pre-existing openclaw.json.
+
+    Backward-compat path for deployments created before the governor existed:
+    on the next build/deploy this injects the ``agents.defaults.params.governor``
+    block and repoints ``agents.defaults.model`` at the cheapest-capable tier —
+    but only when the project's ``.snowclaw/governor.json`` has the governor
+    enabled (a missing file defaults to enabled, so existing projects opt in).
+
+    No-op when the governor is disabled, when the block is already present
+    (idempotent guard), or when no openclaw.json exists. Returns True iff a
+    change was written.
+    """
+    from snowclaw.governor import load_governor_config
+
+    config_path = root / "openclaw.json"
+    if not config_path.exists():
+        return False
+
+    gov = load_governor_config(root)
+    if not gov.enabled:
+        return False
+
+    try:
+        config = json.loads(config_path.read_text())
+    except json.JSONDecodeError:
+        return False
+
+    defaults = config.setdefault("agents", {}).setdefault("defaults", {})
+    params = defaults.setdefault("params", {})
+
+    # Already migrated — bail out fast.
+    if "governor" in params:
+        return False
+
+    params["governor"] = _governor_config_block(gov)
+
+    # Repoint the default at the cheapest-capable tier so the governor actually
+    # takes effect. Per-agent model overrides (agents.<name>.model) are left
+    # untouched — the governor only lowers the shared default.
+    default_model_id = governor_default_model()
+    defaults["model"] = f"{provider_for_model(default_model_id)}/{default_model_id}"
+
+    config_path.write_text(json.dumps(config, indent=2) + "\n")
+    console.print(
+        "  [yellow]→[/yellow] Migrated [cyan]openclaw.json[/cyan]: "
+        "[dim]added cost governor (vendor-neutral cheapest-capable routing)[/dim]"
+    )
+    console.print(
+        "  [dim]Note: if this project is already deployed, run "
+        "`snowclaw push --config-only` then `snowclaw restart` to apply. "
+        "Disable with [cyan]snowclaw governor disable[/cyan].[/dim]"
+    )
+    return True
+
+
+def _governor_config_block(cfg) -> dict:
+    """Build the ``agents.defaults.params.governor`` block for openclaw.json.
+
+    Carries the policy + full tier/cost catalog so routing is transparent and so
+    the (deferred) v2 proxy router can consume the same data. Only emitted when
+    the governor is enabled.
+    """
+    from snowclaw.governor import GOVERNOR_VERSION
+
+    return {
+        "enabled": True,
+        "policy": cfg.policy,
+        "defaultTier": cfg.default_tier,
+        "version": GOVERNOR_VERSION,
+        "tiers": governor_tier_catalog(),
+    }
+
+
 def write_openclaw_config(root: Path, settings: dict):
     """Write openclaw.json with provider and channel config."""
-    default_model_id = settings.get("default_model", CORTEX_MODELS[0]["id"])
+    from snowclaw.governor import load_governor_config
+
+    gov = load_governor_config(root)
+
+    # When the governor is enabled it picks the cheapest-capable default model
+    # (vendor-neutral) rather than the user's raw pick. When disabled, behavior
+    # is exactly as before — the user's selected default stands.
+    if gov.enabled:
+        default_model_id = governor_default_model()
+    else:
+        default_model_id = settings.get("default_model", CORTEX_MODELS[0]["id"])
+
     config: dict = {
         "gateway": {
             "auth": {
@@ -307,6 +501,9 @@ def write_openclaw_config(root: Path, settings: dict):
             "model": f"{provider_for_model(default_model_id)}/{default_model_id}",
         }},
     }
+
+    if gov.enabled:
+        config["agents"]["defaults"].setdefault("params", {})["governor"] = _governor_config_block(gov)
 
     # Cortex providers — split by API surface so Claude models can use OpenClaw's native
     # anthropic-messages transport (auto-injects cache_control markers) while OpenAI / Snowflake
